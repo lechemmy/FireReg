@@ -13,6 +13,7 @@ class StaffPresenceAdmin(admin.ModelAdmin):
     list_display = ('user', 'is_present', 'last_entry', 'last_exit')
     list_filter = ('is_present',)
     search_fields = ('user__username', 'user__first_name', 'user__last_name')
+#
 
 @admin.register(Card)
 class CardAdmin(admin.ModelAdmin):
