@@ -3,17 +3,6 @@ from django.contrib.auth.models import User
 from django.utils import timezone
 import uuid
 
-class RFIDTag(models.Model):
-    """Model representing an RFID tag assigned to a staff member."""
-    tag_id = models.CharField(max_length=100, unique=True, help_text="Unique ID of the RFID tag")
-    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='rfid_tag')
-    is_active = models.BooleanField(default=True, help_text="Whether this tag is currently active")
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    def __str__(self):
-        return f"{self.tag_id} - {self.user.get_full_name() or self.user.username}"
-
 class EntryExitLog(models.Model):
     """Model for logging entry and exit events."""
     EVENT_TYPES = (
@@ -43,14 +32,28 @@ class StaffPresence(models.Model):
         return f"{self.user.get_full_name() or self.user.username} - {status}"
 
 class Card(models.Model):
-    """Model representing a card with a name and card number."""
+    """Model representing a card with a name and card number. Also acts as the RFID tag."""
     name = models.CharField(max_length=100, help_text="Name associated with the card")
-    card_number = models.CharField(max_length=100, unique=True, help_text="Unique card number")
+    card_number = models.CharField(max_length=100, unique=True, help_text="Unique card number (RFID)")
+
+    # Optional link to a User for admin/fire marshal cards that have logins
+    user = models.OneToOneField(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='card')
+
+    # Role flags
+    is_admin = models.BooleanField(default=False)
+    is_fire_marshal = models.BooleanField(default=False)
+
+    # Presence tracking for all cards
+    is_present = models.BooleanField(default=False)
+    last_entry = models.DateTimeField(null=True, blank=True)
+    last_exit = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
-        return f"{self.name} - {self.card_number}"
+        status = 'In' if self.is_present else 'Out'
+        return f"{self.name} - {self.card_number} - {status}"
 
 class APIKey(models.Model):
     """Model representing an API key for authentication."""

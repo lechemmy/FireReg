@@ -9,7 +9,7 @@ import json
 import csv
 from datetime import timedelta
 
-from .models import RFIDTag, EntryExitLog, StaffPresence, Card, APIKey
+from .models import EntryExitLog, StaffPresence, Card, APIKey
 
 class ModelTests(TestCase):
     """Tests for the models in the register app."""
@@ -23,17 +23,6 @@ class ModelTests(TestCase):
             last_name='User'
         )
 
-    def test_rfid_tag_creation(self):
-        """Test creating an RFID tag."""
-        tag = RFIDTag.objects.create(
-            tag_id='12345',
-            user=self.user,
-            is_active=True
-        )
-        self.assertEqual(tag.tag_id, '12345')
-        self.assertEqual(tag.user, self.user)
-        self.assertTrue(tag.is_active)
-        self.assertEqual(str(tag), '12345 - Test User')
 
     def test_entry_exit_log_creation(self):
         """Test creating an entry/exit log."""
@@ -70,7 +59,7 @@ class ModelTests(TestCase):
         )
         self.assertEqual(card.name, 'Test Card')
         self.assertEqual(card.card_number, '54321')
-        self.assertEqual(str(card), 'Test Card - 54321')
+        self.assertEqual(str(card), 'Test Card - 54321 - Out')
 
     def test_api_key_creation(self):
         """Test creating an API key."""
@@ -116,13 +105,6 @@ class ViewTests(TestCase):
             last_name='Marshal'
         )
         self.fire_marshal_group.user_set.add(self.fire_marshal)
-
-        # Create an RFID tag for the test user
-        self.tag = RFIDTag.objects.create(
-            tag_id='12345',
-            user=self.user,
-            is_active=True
-        )
 
         # Create a staff presence record for the test user
         self.presence = StaffPresence.objects.create(
@@ -284,14 +266,7 @@ class APITests(TestCase):
             password='testpassword',
             first_name='Test',
             last_name='User'
-        )
-
-        # Create an RFID tag for the test user
-        self.tag = RFIDTag.objects.create(
-            tag_id='12345',
-            user=self.user,
-            is_active=True
-        )
+)
 
         # Create a staff presence record for the test user
         self.presence = StaffPresence.objects.create(
@@ -303,6 +278,14 @@ class APITests(TestCase):
         self.api_key = APIKey.objects.create(
             user=self.user,
             name='Test API Key'
+        )
+
+        # Create a Card that represents the RFID tag
+        self.card = Card.objects.create(
+            name='Test User',
+            card_number='12345',
+            is_admin=True,
+            user=self.user
         )
 
         # Set up the test client
@@ -383,7 +366,7 @@ class APITests(TestCase):
         )
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.json()['status'], 'error')
-        self.assertEqual(response.json()['message'], 'Invalid or inactive RFID tag')
+        self.assertEqual(response.json()['message'], 'Unknown card')
 
     def test_rfid_scan_api_with_invalid_event_type(self):
         """Test the RFID scan API with an invalid event type."""

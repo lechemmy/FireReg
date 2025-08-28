@@ -80,10 +80,10 @@
                                 </thead>
                                 <tbody>
                                     {% for card in cards %}
-                                        <tr{% if card.id in logged_in_cards %} class="text-muted"{% endif %}>
+                                        <tr{% if card.is_present %} class="text-muted"{% endif %}>
                                             <td>
                                                 <div class="form-check">
-                                                    {% if card.id not in logged_in_cards %}
+                                                    {% if not card.is_present %}
                                                         <input class="form-check-input card-checkbox" type="checkbox" name="card_ids[]" value="{{ card.id }}" id="card-{{ card.id }}">
                                                     {% else %}
                                                         <span class="badge bg-success">Logged In</span>

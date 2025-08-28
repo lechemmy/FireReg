@@ -9,7 +9,7 @@ from django.contrib import messages
 from django.contrib.auth.models import User, Group
 from django.contrib.auth.forms import UserCreationForm, SetPasswordForm
 from django import forms
-from .models import RFIDTag, EntryExitLog, StaffPresence, Card, APIKey
+from .models import EntryExitLog, StaffPresence, Card, APIKey
 import json
 import csv
 import io
@@ -108,26 +108,22 @@ class UserForm(forms.ModelForm):
 def rfid_scan(request):
     """
     API endpoint for RFID tag readers to register entry/exit events.
-    Requires an API key for authentication, which can be provided as:
-    - A query parameter: ?api_key=your_api_key
-    - A header: X-API-Key: your_api_key
+    Auth via API key (query param api_key or header X-API-Key).
 
-    Expects a JSON payload with:
+    Payload:
     {
-        "tag_id": "the_rfid_tag_id",
-        "event_type": "entry" or "exit" (optional - if not provided, will toggle based on current status)
+        "tag_id": "RFID (card_number)",
+        "event_type": "entry" | "exit" (optional; toggles if omitted)
     }
     """
     # Check for API key
     api_key = request.GET.get('api_key') or request.headers.get('X-API-Key')
-
     if not api_key:
         return JsonResponse({'status': 'error', 'message': 'API key is required'}, status=401)
 
     # Validate API key
     try:
         api_key_obj = APIKey.objects.get(key=api_key, is_active=True)
-        # Update last used timestamp
         api_key_obj.last_used = timezone.now()
         api_key_obj.save()
     except APIKey.DoesNotExist:
@@ -140,68 +136,60 @@ def rfid_scan(request):
 
         if not tag_id:
             return JsonResponse({'status': 'error', 'message': 'Invalid request data - tag_id is required'}, status=400)
-
         if event_type is not None and event_type not in ['entry', 'exit']:
             return JsonResponse({'status': 'error', 'message': 'Invalid event_type - must be "entry" or "exit" if provided'}, status=400)
 
-        # Find the RFID tag
-        try:
-            rfid_tag = RFIDTag.objects.get(tag_id=tag_id, is_active=True)
-            user = rfid_tag.user
-        except RFIDTag.DoesNotExist:
-            # Check if this is a card that was imported but not yet used
-            try:
-                card = Card.objects.get(card_number=tag_id)
-                # Create a user for this card if needed
+        # Find the Card by its number (RFID). If not found -> 404
+        card = Card.objects.filter(card_number=tag_id).first()
+        if not card:
+            return JsonResponse({'status': 'error', 'message': 'Unknown card'}, status=404)
+
+        current_time = timezone.now()
+
+        # Determine event_type if omitted, based on card presence
+        if event_type is None:
+            event_type = 'exit' if card.is_present else 'entry'
+
+        # If card belongs to an admin or fire marshal, ensure a User exists and update StaffPresence/EntryExitLog
+        if card.is_admin or card.is_fire_marshal:
+            # Ensure a linked user exists
+            if not card.user:
                 username = card.name.lower().replace(' ', '_')
-                user, user_created = User.objects.get_or_create(
+                user, _ = User.objects.get_or_create(
                     username=username,
-                    defaults={
-                        'first_name': card.name,
-                        'is_active': True
-                    }
+                    defaults={'first_name': card.name, 'is_active': True}
                 )
+                card.user = user
+                card.save(update_fields=['user'])
+            user = card.user
 
-                # Create an RFID tag for this user
-                rfid_tag = RFIDTag.objects.create(
-                    user=user,
-                    tag_id=card.card_number,
-                    is_active=True
-                )
-            except Card.DoesNotExist:
-                return JsonResponse({'status': 'error', 'message': 'Invalid or inactive RFID tag'}, status=404)
+            # Ensure Fire Marshal group membership if flag set
+            if card.is_fire_marshal:
+                fire_marshal_group, _ = Group.objects.get_or_create(name='Fire Marshal')
+                fire_marshal_group.user_set.add(user)
 
-        with transaction.atomic():
-            # Update or create staff presence
-            presence, created = StaffPresence.objects.get_or_create(user=user)
+            with transaction.atomic():
+                presence, _ = StaffPresence.objects.get_or_create(user=user)
+                EntryExitLog.objects.create(user=user, event_type=event_type, timestamp=current_time)
+                if event_type == 'entry':
+                    presence.is_present = True
+                    presence.last_entry = current_time
+                else:
+                    presence.is_present = False
+                    presence.last_exit = current_time
+                presence.save()
 
-            # If event_type is not provided, determine it based on current presence status
-            if event_type is None:
-                event_type = 'exit' if presence.is_present else 'entry'
+        # Always update the Card presence and timestamps
+        if event_type == 'entry':
+            card.is_present = True
+            card.last_entry = current_time
+        else:
+            card.is_present = False
+            card.last_exit = current_time
+        card.save(update_fields=['is_present', 'last_entry', 'last_exit', 'updated_at'])
 
-            # Log the entry/exit event
-            log = EntryExitLog.objects.create(
-                user=user,
-                event_type=event_type,
-                timestamp=timezone.now()
-            )
-
-            # Update presence status
-            if event_type == 'entry':
-                presence.is_present = True
-                presence.last_entry = log.timestamp
-            else:  # exit
-                presence.is_present = False
-                presence.last_exit = log.timestamp
-
-            presence.save()
-
-        return JsonResponse({
-            'status': 'success',
-            'user': user.get_full_name() or user.username,
-            'event_type': event_type,
-            'timestamp': log.timestamp.isoformat()
-        })
+        response_name = card.name if not (card.is_admin or card.is_fire_marshal) or not card.user else (card.user.get_full_name() or card.user.username)
+        return JsonResponse({'status': 'success', 'user': response_name, 'event_type': event_type, 'timestamp': current_time.isoformat()})
 
     except json.JSONDecodeError:
         return JsonResponse({'status': 'error', 'message': 'Invalid JSON'}, status=400)
@@ -380,23 +368,7 @@ def search_cards(request):
     # Get all cards with sorting applied
     all_cards = Card.objects.filter(name__icontains=query).order_by(sort_param)
 
-    # Get information about which cards are currently logged in
-    logged_in_cards = set()
-    for card in all_cards:
-        # Find a user with the card's name
-        username = card.name.lower().replace(' ', '_')
-        try:
-            user = User.objects.get(username=username)
-            # Check if the user has a StaffPresence record and is present
-            try:
-                if user.presence.is_present:
-                    logged_in_cards.add(card.id)
-            except StaffPresence.DoesNotExist:
-                pass
-        except User.DoesNotExist:
-            pass
-
-    # Format the response
+    # Format the response using Card.is_present
     cards_data = []
     for card in all_cards:
         cards_data.append({
@@ -404,7 +376,7 @@ def search_cards(request):
             'name': card.name,
             'card_number': card.card_number,
             'created_at': card.created_at.isoformat() if card.created_at else None,
-            'is_logged_in': card.id in logged_in_cards
+            'is_logged_in': card.is_present,
         })
 
     return JsonResponse({'cards': cards_data})
@@ -433,28 +405,11 @@ def cards(request):
     order_param = f"-{sort_field}" if sort_direction == 'desc' else sort_field
     all_cards = Card.objects.all().order_by(order_param)
 
-    # Get information about which cards are currently logged in
-    logged_in_cards = set()
-    for card in all_cards:
-        # Find a user with the card's name
-        username = card.name.lower().replace(' ', '_')
-        try:
-            user = User.objects.get(username=username)
-            # Check if the user has a StaffPresence record and is present
-            try:
-                if user.presence.is_present:
-                    logged_in_cards.add(card.id)
-            except StaffPresence.DoesNotExist:
-                pass
-        except User.DoesNotExist:
-            pass
-
     # Check if user is a Fire Marshal
     is_fire_marshal = request.user.groups.filter(name='Fire Marshal').exists()
 
     return render(request, 'register/cards.html', {
         'cards': all_cards,
-        'logged_in_cards': logged_in_cards,
         'is_fire_marshal': is_fire_marshal,
         'sort_field': sort_field,
         'sort_direction': sort_direction,
@@ -532,58 +487,35 @@ def log_cards_in_office(request):
 
     for card_id in card_ids:
         try:
-            # Get the card
             card = Card.objects.get(id=card_id)
 
-            # Find or create a user with the card's name
-            username = card.name.lower().replace(' ', '_')
-            user, user_created = User.objects.get_or_create(
-                username=username,
-                defaults={
-                    'first_name': card.name,
-                    'is_active': True
-                }
-            )
+            # Mark card as present if not already
+            if not card.is_present:
+                card.is_present = True
+                card.last_entry = current_time
+                card.save(update_fields=['is_present', 'last_entry', 'updated_at'])
+                success_count += 1
 
-            # Find or create an RFID tag for the user with the card's number
-            rfid_tag, tag_created = RFIDTag.objects.get_or_create(
-                user=user,
-                defaults={
-                    'tag_id': card.card_number,
-                    'is_active': True
-                }
-            )
-
-            # If the tag exists but has a different ID, update it
-            if not tag_created and rfid_tag.tag_id != card.card_number:
-                rfid_tag.tag_id = card.card_number
-                rfid_tag.save()
-
-            with transaction.atomic():
-                # Update or create staff presence
-                presence, presence_created = StaffPresence.objects.get_or_create(user=user)
-
-                # Only log entry if not already present
-                if not presence.is_present:
-                    # Log the entry event
-                    log = EntryExitLog.objects.create(
-                        user=user,
-                        event_type='entry',
-                        timestamp=current_time
+            # If this card is tied to an admin or fire marshal, ensure user presence as well
+            if card.is_admin or card.is_fire_marshal:
+                if not card.user:
+                    username = card.name.lower().replace(' ', '_')
+                    user, _ = User.objects.get_or_create(
+                        username=username,
+                        defaults={'first_name': card.name, 'is_active': True}
                     )
-
-                    # Update presence status
+                    card.user = user
+                    card.save(update_fields=['user'])
+                presence, _ = StaffPresence.objects.get_or_create(user=card.user)
+                if not presence.is_present:
+                    EntryExitLog.objects.create(user=card.user, event_type='entry', timestamp=current_time)
                     presence.is_present = True
                     presence.last_entry = current_time
                     presence.save()
 
-                    success_count += 1
-
         except Card.DoesNotExist:
-            # Skip if the card doesn't exist
             continue
         except Exception as e:
-            # Log the error but continue processing other cards
             print(f"Error processing card {card_id}: {str(e)}")
             continue
 
